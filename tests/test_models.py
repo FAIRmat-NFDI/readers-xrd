@@ -85,6 +85,15 @@ def test_rsm_requires_a_matching_outer_axis(outer_size):
             XRDOutput.model_validate(output)
 
 
+def test_rsm_accepts_a_scalar_fixed_axis_alongside_its_outer_axis():
+    output = _minimal_output()
+    output['intensity'] = np.ones((2, 5)) * ureg.dimensionless
+    output['metadata'] = {'scan_type': 'rsm'}
+    output['Omega'] = 10 * ureg.degree
+    output['Chi'] = np.arange(2) * ureg.degree
+    XRDOutput.model_validate(output)
+
+
 @pytest.mark.parametrize(
     ('intensity_shape', 'two_theta_shape', 'message'),
     [

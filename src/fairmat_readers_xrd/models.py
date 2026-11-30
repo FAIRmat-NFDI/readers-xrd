@@ -57,7 +57,7 @@ class XRDMetadata(BaseModel):
         default=None,
         description=(
             'Metadata records grouped by category, such as sample, detector or users. '
-            'Each record contains a key, values and sources (paths in the file).'
+            'Each record contains a key, values and sources (paths or tags).'
         ),
     )
     scan_mode: str | None = None
@@ -106,7 +106,7 @@ class XRDOutput(BaseModel):
             if self.two_theta is None or self.two_theta.shape != (shape[1],):
                 raise ValueError(f'RSM 2Theta must have shape ({shape[1]},).')
             if not any(
-                axis is not None and axis.shape == (shape[0],)
+                getattr(axis, 'shape', ()) == (shape[0],)
                 for axis in (self.Omega, self.Chi, self.Phi)
             ):
                 raise ValueError(
