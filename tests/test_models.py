@@ -71,6 +71,42 @@ def test_intensity_and_two_theta_lengths_must_match():
         XRDOutput.model_validate(output)
 
 
+@pytest.mark.parametrize('outer_size', [None, 2, 3])
+def test_rsm_requires_a_matching_outer_axis(outer_size):
+    output = _minimal_output()
+    output['intensity'] = np.ones((2, 5)) * ureg.dimensionless
+    output['metadata'] = {'scan_type': 'rsm'}
+    if outer_size is not None:
+        output['Omega'] = np.arange(outer_size) * ureg.degree
+    if outer_size == output['intensity'].shape[0]:
+        XRDOutput.model_validate(output)
+    else:
+        with pytest.raises(ValidationError, match='RSM requires Omega, Chi or Phi'):
+            XRDOutput.model_validate(output)
+
+
+@pytest.mark.parametrize(
+    ('intensity_shape', 'two_theta_shape', 'message'),
+    [
+        ((5,), (5,), 'RSM intensity'),
+        ((2, 0), (0,), 'RSM intensity'),
+        ((2, 5), (1,), 'RSM 2Theta'),
+        ((2, 5), (2, 5), 'RSM 2Theta'),
+    ],
+)
+def test_rsm_requires_two_dimensional_intensity_and_a_two_theta_vector(
+    intensity_shape, two_theta_shape, message
+):
+    output = {
+        'intensity': np.ones(intensity_shape) * ureg.dimensionless,
+        '2Theta': np.ones(two_theta_shape) * ureg.degree,
+        'Omega': np.arange(2) * ureg.degree,
+        'metadata': {'scan_type': 'rsm'},
+    }
+    with pytest.raises(ValidationError, match=message):
+        XRDOutput.model_validate(output)
+
+
 @pytest.mark.parametrize(
     'reader, path',
     [

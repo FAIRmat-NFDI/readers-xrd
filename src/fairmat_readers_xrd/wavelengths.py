@@ -3,8 +3,6 @@
 International Tables for Crystallography (2006), Vol. C, Table 4.2.2.1:
 https://onlinelibrary.wiley.com/iucr/itc/Cb/ch4o2v0001/sec4o2o2/
 Values retain the published precision; uncertainty estimates are not stored.
-
-XRAY_WAVELENGTHS provides fallback values for the RAW4 parser.
 """
 
 K_ALPHA_WAVELENGTHS = {

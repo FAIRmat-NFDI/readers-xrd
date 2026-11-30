@@ -25,6 +25,7 @@ import pint
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Quantity = pint.Quantity
+_RSM_NDIM = 2
 
 
 class XRDSource(BaseModel):
@@ -52,8 +53,13 @@ class XRDMetadata(BaseModel):
     instrument_id: str | None = None
     start_time: str | None = None
     end_time: str | None = None
-    # Metadata records grouped by category, with source paths for extracted values.
-    details: dict[str, Any] | None = None
+    details: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            'Metadata records grouped by category, such as sample, detector or users. '
+            'Each record contains a key, values and sources (paths in the file).'
+        ),
+    )
     scan_mode: str | None = None
     scan_axis: str | None = None
     scan_type: str | None = None
@@ -64,10 +70,13 @@ class XRDOutput(BaseModel):
     """
     Output of a `read_*` function. Intensity is required.
 
-    2Theta can be a one-element array, a vector matching the last dimension
-    of the intensity array, or an array matching its full shape. It may be
-    omitted if the reported scan axis is Omega and the Omega array matches
-    the intensity shape.
+    RSM scans require a 2D intensity array and 1D axes for 2Theta and the
+    outer scan coordinate, matching the columns and rows respectively.
+
+    For other scans, 2Theta can be a one-element array, a vector matching the
+    last dimension of the intensity array, or an array matching its full shape.
+    It may be omitted if the reported scan axis is Omega and the Omega array
+    matches the intensity shape.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra='forbid')
@@ -88,8 +97,22 @@ class XRDOutput(BaseModel):
 
     @model_validator(mode='after')
     def intensity_matches_two_theta(self) -> 'XRDOutput':
-        if not self.intensity.shape:
+        shape = self.intensity.shape
+        if not shape:
             raise ValueError('intensity must contain measurement points')
+        if self.metadata is not None and self.metadata.scan_type == 'rsm':
+            if len(shape) != _RSM_NDIM or not all(shape):
+                raise ValueError('RSM intensity must be a nonempty 2D array.')
+            if self.two_theta is None or self.two_theta.shape != (shape[1],):
+                raise ValueError(f'RSM 2Theta must have shape ({shape[1]},).')
+            if not any(
+                axis is not None and axis.shape == (shape[0],)
+                for axis in (self.Omega, self.Chi, self.Phi)
+            ):
+                raise ValueError(
+                    f'RSM requires Omega, Chi or Phi of shape ({shape[0]},).'
+                )
+            return self
         if self.two_theta is None:
             if (
                 self.Omega is None
@@ -97,17 +120,17 @@ class XRDOutput(BaseModel):
                 or self.metadata.scan_axis != 'Omega'
             ):
                 raise ValueError('2Theta is required unless an Omega scan is reported')
-            if self.Omega.shape != self.intensity.shape:
+            if self.Omega.shape != shape:
                 raise ValueError(
                     'Without 2Theta, Omega and intensity must have the same shape.'
                 )
         elif self.two_theta.shape not in (
             (1,),
-            (self.intensity.shape[-1],),
-            self.intensity.shape,
+            (shape[-1],),
+            shape,
         ):
             raise ValueError(
-                f'intensity has {self.intensity.shape[-1]} points along 2Theta, '
+                f'intensity has {shape[-1]} points along 2Theta, '
                 f'but 2Theta has shape {self.two_theta.shape}'
             )
         return self

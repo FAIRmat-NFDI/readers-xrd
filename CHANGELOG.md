@@ -22,6 +22,7 @@
 - Accept a single fixed 2Theta value. A reported Omega scan may omit 2Theta when
   Omega and intensity have the same shape. Return RAW4 source values as Pint
   quantities.
+- Validate that RSM output has 2D intensities and matching 1D scan axes.
 
 - Respect RAW4 block lengths, record sizes and point counts; reject unsupported
   modes, multiple ranges and truncated input.

@@ -13,8 +13,12 @@ import pint
 import pytest
 
 from fairmat_readers_xrd import read_bruker_brml, read_panalytical_xrdml
-from fairmat_readers_xrd.timing import counting_time, rasx_counting_time
-from fairmat_readers_xrd.utils import detect_scan_type, modify_scan_data
+from fairmat_readers_xrd.utils import (
+    counting_time,
+    detect_scan_type,
+    modify_scan_data,
+    rasx_counting_time,
+)
 
 
 def intensity_xrdml_scan(

@@ -79,7 +79,7 @@ class BrukerRAW4Parser:
         self.filepath = Path(filepath)
         self.metadata = {}
         self.scan_params = {}
-        self.intensities = None
+        self.intensities: list[float] | None = None
         self.angles: list[float] | None = None
         self.logger = logging.getLogger(__name__)
 

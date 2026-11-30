@@ -32,17 +32,15 @@ from fairmat_readers_xrd.metadata_extraction import (
     xrdml_metadata,
 )
 from fairmat_readers_xrd.models import validate_output
-from fairmat_readers_xrd.timing import (
-    complete_scan_times,
-    counting_time,
-    rasx_counting_time,
-)
 
 # from pynxtools.dataconverter.convert import transfer_data_into_template
 from fairmat_readers_xrd.utils import (
+    complete_scan_times,
+    counting_time,
     detect_scan_type,
     intensity_quantity,
     modify_scan_data,
+    rasx_counting_time,
     to_pint_quantity,
 )
 
