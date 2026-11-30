@@ -16,8 +16,7 @@ from fairmat_readers_xrd import (
     read_panalytical_xrdml,
     read_rigaku_rasx,
 )
-from fairmat_readers_xrd.bruker_raw_parser import BrukerRAW4Parser
-from fairmat_readers_xrd.metadata_extraction import raw_metadata
+from fairmat_readers_xrd.bruker_raw_parser import BrukerRAW4Parser, raw_metadata
 from fairmat_readers_xrd.wavelengths import K_ALPHA_WAVELENGTHS
 
 

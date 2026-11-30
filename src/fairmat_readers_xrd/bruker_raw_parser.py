@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from fairmat_readers_xrd._metadata import _key, _record, _text
 from fairmat_readers_xrd.wavelengths import XRAY_WAVELENGTHS
 
 # RAW4 block identifiers and fixed header sizes (bytes).
@@ -281,6 +282,39 @@ class BrukerRAW4Parser:
             lines.append(f'{angle:.4f}  {intensity:.2f}')
 
         return '\n'.join(lines)
+
+
+def raw_metadata(metadata: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """
+    Collect user, comment, and acquisition program metadata from parsed RAW4 data.
+
+    Args:
+        metadata (dict): Values extracted by the RAW4 parser.
+
+    Returns:
+        dict: Lists of user, note, and program records with their source tags.
+    """
+    details: dict[str, list[dict[str, Any]]] = {'users': [], 'notes': [], 'program': []}
+    user = _text(metadata.get('user'))
+    if user:
+        details['users'].append(
+            _record(_key('user', user), {'name': user}, {'name': 'RAW4/USER'})
+        )
+    comment = _text(metadata.get('comment'))
+    if comment:
+        details['notes'].append(
+            _record('raw4_comment', {'text': comment}, {'text': 'RAW4/COMMENT'})
+        )
+    creator = _text(metadata.get('creator'))
+    if creator:
+        details['program'].append(
+            _record(
+                'acquisition_program',
+                {'name': creator, 'version': _text(metadata.get('creator_version'))},
+                {'name': 'RAW4/CREATOR', 'version': 'RAW4/CREATOR_VERSION'},
+            )
+        )
+    return details
 
 
 def read_bruker_raw4(filepath: str) -> dict[str, Any]:

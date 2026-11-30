@@ -21,6 +21,13 @@ if TYPE_CHECKING:
         BoundLogger,
     )
 
+from fairmat_readers_xrd._metadata import (
+    _key,
+    _merge_records_by_key,
+    _parse_metadata_quantity,
+    _record,
+    _text,
+)
 from fairmat_readers_xrd.utils import intensity_quantity, to_pint_quantity
 
 
@@ -330,6 +337,170 @@ class RASXfile:
 
         return output
 
+    def get_metadata_details(
+        self, logger: 'BoundLogger | None' = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """
+        Extract metadata from the measurement conditions of RASX profiles.
+
+        Fixed axis positions are included when all profiles report them with
+        compatible units. The positions follow the original profile order.
+
+        Args:
+            logger (BoundLogger, optional): Logger for invalid or conflicting metadata.
+
+        Returns:
+            dict: Metadata records grouped by category, with source paths for
+                each retained field.
+        """
+        details: dict[str, list[dict[str, Any]]] = {
+            'users': [],
+            'notes': [],
+            'instrument_notes': [],
+            'detector': [],
+            'sample': [],
+            'positioners': [],
+        }
+        profiles = self.meta[: len(self.data)]
+        for index, meta in enumerate(profiles):
+            base = self.metadata_paths[index]
+            general = meta.get('GeneralInformation', {})
+            operator = _text(general.get('Operator'))
+            if operator:
+                details['users'].append(
+                    _record(
+                        _key('user', operator),
+                        {'name': operator},
+                        {'name': f'{base}/GeneralInformation/Operator'},
+                    )
+                )
+            for name in (
+                'Comment',
+                'Memo',
+                'UserGroup',
+                'SystemName',
+                'Type',
+                'Version',
+            ):
+                value = general.get(name)
+                if value is not None and str(value).strip():
+                    text = (
+                        str(value)
+                        if name in ('Comment', 'Memo')
+                        else f'{name}: {value}'
+                    )
+                    details['notes'].append(
+                        _record(
+                            _key('rasx_note', f'{name}:{text}'),
+                            {'text': text},
+                            {'text': f'{base}/GeneralInformation/{name}'},
+                        )
+                    )
+            details['sample'].append(
+                _record(
+                    'sample',
+                    {'sample_name': _text(general.get('SampleName'))},
+                    {'sample_name': f'{base}/GeneralInformation/SampleName'},
+                )
+            )
+            hardware = meta.get('HardwareConfig', {})
+            details['detector'].append(
+                _record(
+                    'primary_detector',
+                    {'description': _text(hardware.get('Detector'))},
+                    {
+                        'description': (
+                            f'{base}/HWConfigurations/Categories/Detector/@SelectedUnit'
+                        )
+                    },
+                )
+            )
+            for name, value in hardware.get('optics_settings', {}).items():
+                if _text(value):
+                    text = f'Optics {name}: {value.strip()}'
+                    details['instrument_notes'].append(
+                        _record(
+                            _key('rasx_optics', f'{name}:{value}'),
+                            {'text': text},
+                            {'text': f'{base}/HWConfigurations/Optics/{name}'},
+                        )
+                    )
+        # Keep fixed positions for the axes below when every profile reports
+        # a position in compatible angular or length units.
+        axes = {
+            'ThetaS',
+            'ThetaD',
+            'TwoTheta',
+            'Omega',
+            'Chi',
+            'Phi',
+            'Z',
+            'Zs',
+            'Zr',
+            'Ts',
+            'Alpha',
+            'Beta',
+            'Rx',
+            'Ry',
+        }
+        for name in sorted(axes):
+            entries = [meta.get('Axes', {}).get(name) for meta in profiles]
+            if not entries or any(
+                axis is None or axis.State != 'Fixed' for axis in entries
+            ):
+                continue
+            values = [
+                _parse_metadata_quantity(
+                    axis.Position,
+                    axis.Unit,
+                    f'{self.metadata_paths[index]}/Axes/{name}/@Position',
+                    logger,
+                )
+                for index, axis in enumerate(entries)
+            ]
+            if any(
+                value is None
+                or not (
+                    value.is_compatible_with('radian')
+                    or value.is_compatible_with('meter')
+                )
+                for value in values
+            ):
+                continue
+            unit = values[0].units
+            if not all(value.is_compatible_with(unit) for value in values):
+                continue
+            details['positioners'].append(
+                _record(
+                    _key('rasx_axis', name),
+                    {
+                        'name': name,
+                        'description': 'Fixed axis positions in RASX profile order.',
+                        'value': np.array(
+                            [value.to(unit).magnitude for value in values]
+                        )
+                        * unit,
+                    },
+                    {
+                        'name': (
+                            f'{self.metadata_paths[0]}/Axes/Axis[@Name="{name}"]/@Name'
+                        ),
+                        'description': (
+                            f'{self.metadata_paths[0]}/Axes/Axis[@Name="{name}"]/@State'
+                        ),
+                        'value': [
+                            f'{self.metadata_paths[i]}/Axes/'
+                            f'Axis[@Name="{name}"]/@Position'
+                            for i in range(len(entries))
+                        ],
+                    },
+                )
+            )
+        return {
+            family: _merge_records_by_key(records, logger)
+            for family, records in details.items()
+        }
+
     def get_starttime(self, idx=0, to_seconds=True):
         starttime = self.meta[idx]['ScanInformation']['StartTime']
         parsed_time = time.strptime(starttime, '%Y-%m-%dT%H:%M:%SZ')
@@ -337,6 +508,13 @@ class RASXfile:
             return time.mktime(parsed_time)
         else:
             return parsed_time
+
+
+def _as_list(
+    value: dict[str, Any] | list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Wrap a single XML entry in a list and use an empty list for missing entries."""
+    return value if isinstance(value, list) else [value] if value else []
 
 
 class BRMLfile:
@@ -596,3 +774,173 @@ class BRMLfile:
                     )
 
         return output
+
+    def get_metadata_details(
+        self, logger: 'BoundLogger | None' = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """
+        Extract fixed drive positions and instrument metadata from BRML.
+
+        Drive positions are included when every scan provides values with
+        compatible units. The positions follow the order of the RawData files.
+
+        Args:
+            logger (BoundLogger, optional): Logger for invalid or conflicting metadata.
+
+        Returns:
+            dict: Metadata records grouped by category, with source paths for
+                each retained field.
+        """
+        details: dict[str, list[dict[str, Any]]] = {'positioners': [], 'detector': []}
+        for name, entries in self.motors.items():
+            if len(entries) != len(self.data['ScanName']) or any(
+                entry is None for entry in entries
+            ):
+                continue
+            positions = [
+                _parse_metadata_quantity(
+                    entry.get('Value'),
+                    entry.get('Unit'),
+                    f'Drives/{name}/Position',
+                    logger,
+                )
+                for entry in entries
+            ]
+            if any(
+                value is None
+                or not (
+                    value.is_compatible_with('radian')
+                    or value.is_compatible_with('meter')
+                )
+                for value in positions
+            ):
+                continue
+            unit = positions[0].units
+            if not all(value.is_compatible_with(unit) for value in positions):
+                continue
+            details['positioners'].append(
+                _record(
+                    _key('brml_motor', name),
+                    {
+                        'name': name,
+                        'description': (
+                            'Fixed drive positions recorded in RawData block order.'
+                        ),
+                        'value': np.array(
+                            [value.to(unit).magnitude for value in positions]
+                        )
+                        * unit,
+                    },
+                    {
+                        'name': (
+                            f'FixedInformation/Drives/'
+                            f'InfoData[@LogicName="{name}"]/@LogicName'
+                        ),
+                        'description': 'FixedInformation/Drives',
+                        'value': [
+                            f'{item["path"]}/FixedInformation/Drives/'
+                            f'InfoData[@LogicName="{name}"]/Position/@Value'
+                            for item in self.fixed_information
+                        ],
+                    },
+                )
+            )
+        for item in self.fixed_information:
+            detector_count = len(details['detector'])
+            for side in ('PrimaryTracks', 'SecondaryTracks'):
+                tracks = item['value'].get('Instrument', {}).get(side, {})
+                for track in _as_list(tracks.get('TrackInfoData')):
+                    for index, node in enumerate(
+                        _as_list(track.get('MountedOptics', {}).get('InfoData'))
+                    ):
+                        base = (
+                            f'{item["path"]}/FixedInformation/Instrument/{side}/'
+                            'TrackInfoData'
+                            f'[@LogicName="{track.get("@LogicName", "")}"]/'
+                            f'MountedOptics/InfoData[{index + 1}]'
+                        )
+                        key = _key(
+                            f'brml_{side}',
+                            node.get('BeringInfo', {}).get('@ObjectPath')
+                            or (
+                                f'{track.get("@LogicName", "")}/'
+                                f'{node.get("@LogicName", index)}'
+                            ),
+                        )
+                        name = _text(node.get('@VisibleName'))
+                        kind = node.get('@xsi:type', '')
+                        class_path = node.get('BeringInfo', {}).get('@ClassPath', '')
+                        values: dict[str, Any] = {'name': name}
+                        sources = {'name': f'{base}/@VisibleName'}
+                        tube = node.get('Tube', {})
+                        serial = _text(tube.get('SerialNumber', {}).get('@Value'))
+                        if serial:
+                            details.setdefault('source_fabrication', []).append(
+                                _record(
+                                    'tube_fabrication',
+                                    {'serial_number': serial},
+                                    {
+                                        'serial_number': (
+                                            f'{base}/Tube/SerialNumber/@Value'
+                                        )
+                                    },
+                                )
+                            )
+                        if '/Optic/Detector/' in class_path:
+                            details['detector'].append(
+                                _record(
+                                    'primary_detector',
+                                    {'description': name},
+                                    {'description': f'{base}/@VisibleName'},
+                                )
+                            )
+                            continue
+                        if kind in (
+                            'FixedSlitInfoDataExt',
+                            'VarSlitInfoData',
+                            'DetectorSlitInfoData',
+                        ):
+                            field = 'SlitWidth' if 'SlitWidth' in node else 'Height'
+                            size = node.get(field, {})
+                            values['size'] = _parse_metadata_quantity(
+                                size.get('@Value'),
+                                size.get('@Unit'),
+                                f'{base}/{field}',
+                                logger,
+                                'meter',
+                            )
+                            sources['size'] = f'{base}/{field}/@Value'
+                            values['description'] = (
+                                f'Slit in {side}. Opening field: {field}.'
+                            )
+                            sources['description'] = base
+                            family = 'apertures'
+                        elif kind == 'GoebelMirrorInfoData':
+                            family = 'mirrors'
+                        else:
+                            # Product names do not establish crystal
+                            # material or geometry.
+                            text = (
+                                f'Mounted optic {side}/'
+                                f'{node.get("@LogicName", index)}: '
+                                f'{name or kind}; source type {kind}.'
+                            )
+                            details.setdefault('instrument_notes', []).append(
+                                _record(key, {'text': text}, {'text': base})
+                            )
+                            continue
+                        details.setdefault(family, []).append(
+                            _record(key, values, sources)
+                        )
+            if len(details['detector']) == detector_count:
+                details['detector'].append(
+                    _record(
+                        'primary_detector',
+                        {'description': None},
+                        {},
+                    )
+                )
+        return {
+            family: _merge_records_by_key(records, logger)
+            for family, records in details.items()
+        }
