@@ -71,6 +71,51 @@ def test_intensity_and_two_theta_lengths_must_match():
         XRDOutput.model_validate(output)
 
 
+@pytest.mark.parametrize('outer_size', [None, 2, 3])
+def test_rsm_requires_a_matching_outer_axis(outer_size):
+    output = _minimal_output()
+    output['intensity'] = np.ones((2, 5)) * ureg.dimensionless
+    output['metadata'] = {'scan_type': 'rsm'}
+    if outer_size is not None:
+        output['Omega'] = np.arange(outer_size) * ureg.degree
+    if outer_size == output['intensity'].shape[0]:
+        XRDOutput.model_validate(output)
+    else:
+        with pytest.raises(ValidationError, match='RSM requires Omega, Chi or Phi'):
+            XRDOutput.model_validate(output)
+
+
+def test_rsm_accepts_a_scalar_fixed_axis_alongside_its_outer_axis():
+    output = _minimal_output()
+    output['intensity'] = np.ones((2, 5)) * ureg.dimensionless
+    output['metadata'] = {'scan_type': 'rsm'}
+    output['Omega'] = 10 * ureg.degree
+    output['Chi'] = np.arange(2) * ureg.degree
+    XRDOutput.model_validate(output)
+
+
+@pytest.mark.parametrize(
+    ('intensity_shape', 'two_theta_shape', 'message'),
+    [
+        ((5,), (5,), 'RSM intensity'),
+        ((2, 0), (0,), 'RSM intensity'),
+        ((2, 5), (1,), 'RSM 2Theta'),
+        ((2, 5), (2, 5), 'RSM 2Theta'),
+    ],
+)
+def test_rsm_requires_two_dimensional_intensity_and_a_two_theta_vector(
+    intensity_shape, two_theta_shape, message
+):
+    output = {
+        'intensity': np.ones(intensity_shape) * ureg.dimensionless,
+        '2Theta': np.ones(two_theta_shape) * ureg.degree,
+        'Omega': np.arange(2) * ureg.degree,
+        'metadata': {'scan_type': 'rsm'},
+    }
+    with pytest.raises(ValidationError, match=message):
+        XRDOutput.model_validate(output)
+
+
 @pytest.mark.parametrize(
     'reader, path',
     [
@@ -81,15 +126,15 @@ def test_intensity_and_two_theta_lengths_must_match():
     ],
 )
 def test_readers_validate_their_output(reader, path, monkeypatch):
-    original = readers.modify_scan_data
+    original = XRDOutput.model_validate
 
-    def drop_two_theta(scan_data, scan_type):
-        modified = original(scan_data, scan_type)
-        modified.pop('2Theta', None)
-        return modified
+    def remove_intensity(output: dict[str, object]) -> XRDOutput:
+        """Pass an incomplete reader result to the real output validator."""
+        incomplete = {k: v for k, v in output.items() if k != 'intensity'}
+        return original(incomplete)
 
-    monkeypatch.setattr(readers, 'modify_scan_data', drop_two_theta)
-    with pytest.raises(ValidationError, match='2Theta'):
+    monkeypatch.setattr(XRDOutput, 'model_validate', remove_intensity)
+    with pytest.raises(ValidationError, match='intensity'):
         reader(path)
 
 
@@ -109,3 +154,22 @@ def test_source_values_must_be_quantities(field):
     output['metadata'] = {'source': {field: 1.5}}
     with pytest.raises(ValidationError, match=field):
         XRDOutput.model_validate(output)
+
+
+def test_fixed_and_unreported_two_theta_in_omega_scan():
+    output = _minimal_output()
+    output['metadata'] = {'scan_axis': 'Omega'}
+    output['Omega'] = np.linspace(1, 5, 5) * ureg.degree
+    output['2Theta'] = np.array([44]) * ureg.degree
+    XRDOutput.model_validate(output)
+    del output['2Theta']
+    XRDOutput.model_validate(output)
+
+
+def test_output_accepts_end_time_and_user_metadata():
+    output = _minimal_output()
+    output['metadata'] = {
+        'end_time': '2026-11-16T12:00:00+01:00',
+        'details': {'users': [{'key': 'user', 'values': {'name': 'Operator'}}]},
+    }
+    XRDOutput.model_validate(output)

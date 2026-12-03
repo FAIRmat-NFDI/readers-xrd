@@ -9,9 +9,11 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import TYPE_CHECKING
+from os import PathLike
+from typing import IO, TYPE_CHECKING, Any
 
 import numpy as np
+import pint
 import xmltodict
 
 if TYPE_CHECKING:
@@ -19,7 +21,14 @@ if TYPE_CHECKING:
         BoundLogger,
     )
 
-from fairmat_readers_xrd.utils import to_pint_quantity
+from fairmat_readers_xrd._metadata import (
+    _key,
+    _merge_records_by_key,
+    _parse_metadata_quantity,
+    _record,
+    _text,
+)
+from fairmat_readers_xrd.utils import intensity_quantity, to_pint_quantity
 
 
 def try_scalar(val):
@@ -34,7 +43,9 @@ def try_scalar(val):
     return val
 
 
-def parse_rasx_metadata(xml):
+def parse_rasx_metadata(
+    xml: str | PathLike[str] | IO[bytes] | IO[str],
+) -> dict[str, Any]:
     mdata = dict()
     # xml.seek(0)
     tree = ET.parse(xml)
@@ -58,6 +69,9 @@ def parse_rasx_metadata(xml):
     for category in hwconf.find('Categories'):
         optics[category.attrib['Name']] = category.attrib['SelectedUnit']
     optics['Monochromator'] = [child.text for child in hwconf.find('Optics')]
+    hwdict['optics_settings'] = {
+        child.tag: child.text for child in hwconf.find('Optics')
+    }
     hwdict['Detector'] = optics['Detector']
 
     distances = hwdict['distances'] = []
@@ -134,13 +148,16 @@ def parse_rasx_metadata(xml):
 
 
 class RASXfile:
-    def __init__(self, path, verbose=True):
+    def __init__(
+        self, path: str | PathLike[str] | IO[bytes], verbose: bool = True
+    ) -> None:
         with zipfile.ZipFile(path) as fh:
             # get the path for Profile<num>.txt
             profiles = [f.filename for f in fh.filelist if 'Profile' in f.filename]
             numscans = len(profiles)
             data = []
             meta = []
+            self.metadata_paths = []
             for i in range(numscans):
                 if verbose:
                     if not i:
@@ -153,12 +170,13 @@ class RASXfile:
                 with fh.open(profile) as f:
                     ## python >= 3.7:
                     f.seek(3)  # skip the 3 non-ascii symbols at the start
-                    data.append(np.loadtxt(f))
+                    data.append(np.loadtxt(f, ndmin=2))
                     ## the ugly way to stay python < 3.7 compatible:
                     # _content = BytesIO(f.read()[3:])
                     # data.append(np.loadtxt(_content))
                 with fh.open(metafile) as xml:
                     meta.append(parse_rasx_metadata(xml))
+                    self.metadata_paths.append(metafile)
 
             ## loading images if available
             images = [f.filename for f in fh.filelist if 'Image' in f.filename]
@@ -177,7 +195,9 @@ class RASXfile:
 
                 with fh.open(metafile) as xml:
                     meta.append(parse_rasx_metadata(xml))
+                    self.metadata_paths.append(metafile)
                 optics = meta[-1]['HardwareConfig']['optics']
+                det_shape: tuple[int, ...]
                 if optics['Detector'] == 'HyPix3000(H)':
                     det_shape = 385, 775
                 elif optics['Detector'] == 'HyPix3000(V)':
@@ -226,7 +246,9 @@ class RASXfile:
 
         return output
 
-    def get_scan_data(self, logger: 'BoundLogger' = None):
+    def get_scan_data(
+        self, logger: 'BoundLogger | None' = None
+    ) -> dict[str, list[pint.Quantity | None]]:
         """
         Collect intensity, two_theta, and axis positions. If units are not available for
         two_theta or axis positions, they will default to 'deg'.
@@ -238,37 +260,39 @@ class RASXfile:
             Dict[str, Any]: Each element contains a list of scan data as ureg.Quantity
                 arrays.
         """
-        output = collections.defaultdict(list)
-
-        scan_axis = None
-        scan_info = self.get_scan_info()
-        if scan_info:
-            scan_axis = scan_info.get('AxisName', None)
-
-        for scan in self.data:
-            # get intensity and two_theta
-            two_theta, intensity, _ = scan.transpose(1, 0)
-            output['intensity'].append(to_pint_quantity(intensity, None))
-            output['2Theta'].append(
-                to_pint_quantity(
-                    two_theta,
-                    self.units.get(scan_axis, 'deg'),
+        output: dict[str, list[pint.Quantity | None]] = collections.defaultdict(list)
+        aliases = {
+            'TwoTheta': '2Theta',
+            '2Theta': '2Theta',
+            'TwoThetaOmega': '2Theta',
+            'TwoThetaTheta': '2Theta',
+            'Omega': 'Omega',
+            'Chi': 'Chi',
+            'Phi': 'Phi',
+        }
+        coordinates = []
+        for profile, metadata in zip(self.data, self.meta):
+            info = metadata['ScanInformation']
+            name = info.get('AxisName')
+            if name not in aliases:
+                raise ValueError(f'Unsupported RASX scan axis: {name!r}.')
+            axes = {
+                ('2Theta' if axis.Name == 'TwoTheta' else axis.Name): to_pint_quantity(
+                    np.array([axis.Position]), axis.Unit
                 )
+                for axis in metadata['Axes'].values()
+                if axis.Name in ('TwoTheta', 'Omega', 'Chi', 'Phi', 'X', 'Y')
+                and axis.Position is not None
+            }
+            axes[aliases[name]] = to_pint_quantity(
+                profile[:, 0], info.get('PositionUnit', 'deg')
             )
-
-        for axis in ['Omega', 'Chi', 'Phi', 'X', 'Y']:
-            # get axis positions
-            if axis not in self.positions:
-                output[axis] = None
-                continue
-            if not isinstance(self.positions[axis], np.ndarray):
-                self.positions[axis] = np.array([self.positions[axis]])
-            for axis_data_per_scan in self.positions[axis]:
-                reshaped_axis_data = axis_data_per_scan.reshape(-1)
-                output[axis].append(
-                    to_pint_quantity(reshaped_axis_data, self.units.get(axis, 'deg'))
-                )
-
+            coordinates.append(axes)
+            output['intensity'].append(
+                intensity_quantity(profile[:, 1], info.get('IntensityUnit'))
+            )
+        for name in set().union(*(row.keys() for row in coordinates)):
+            output[name] = [row.get(name) for row in coordinates]
         return output
 
     def get_scan_info(self):
@@ -280,41 +304,202 @@ class RASXfile:
         """
         return self.meta[0].get('ScanInformation', {})
 
-    def get_source_info(self):
+    def get_source_info(self) -> dict[str, Any]:
         """
         Collects meta information of the X-ray source along with associated units.
 
         Returns:
-            Dict[str, Any]: Each dict item contains a list with numerical value
-                (float or int) at index 0 and unit (str) at index 1. One exception
-                is the item with key 'TargetName' which has str at both indices.
-                If quantity is not available, the dict item will default to [].
+            Dict[str, Any]: The dictionary contains 'TargetName' as reported and
+                numeric source values as Pint quantities. Missing values are
+                omitted, and numeric zero values are retained.
         """
-        output = collections.defaultdict(list)
-        source = collections.defaultdict(
-            list, self.meta[0]['HardwareConfig']['xraygenerator']
-        )
+        output = {}
+        source = self.meta[0]['HardwareConfig']['xraygenerator']
 
-        if source['TargetName']:
+        if source.get('TargetName') is not None:
             output['TargetName'] = source['TargetName']
-        if source['Voltage']:
+        if source.get('Voltage') is not None:
             output['Voltage'] = to_pint_quantity(
                 source['Voltage'],
                 source.get('VoltageUnit', 'kV'),
             )
-        if source['Current']:
+        if source.get('Current') is not None:
             output['Current'] = to_pint_quantity(
                 source['Current'],
                 source.get('CurrentUnit', 'mA'),
             )
         for wavelength in ['WavelengthKalpha1', 'WavelengthKalpha2', 'WavelengthKbeta']:
-            if source[wavelength]:
+            if source.get(wavelength) is not None:
                 output[wavelength] = to_pint_quantity(
                     source[wavelength],
                     source.get(wavelength + 'Unit', 'angstrom'),
                 )
 
         return output
+
+    def get_metadata_details(
+        self, logger: 'BoundLogger | None' = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """
+        Extract metadata from the measurement conditions of RASX profiles.
+
+        Fixed axis positions are included when all profiles report them with
+        compatible units. The positions follow the original profile order.
+
+        Args:
+            logger (BoundLogger, optional): Logger for invalid or conflicting metadata.
+
+        Returns:
+            dict: Metadata records grouped by category, with source paths for
+                each retained field.
+        """
+        details: dict[str, list[dict[str, Any]]] = {
+            'users': [],
+            'notes': [],
+            'instrument_notes': [],
+            'detector': [],
+            'sample': [],
+            'positioners': [],
+        }
+        profiles = self.meta[: len(self.data)]
+        for index, meta in enumerate(profiles):
+            base = self.metadata_paths[index]
+            general = meta.get('GeneralInformation', {})
+            operator = _text(general.get('Operator'))
+            if operator:
+                details['users'].append(
+                    _record(
+                        _key('user', operator),
+                        {'name': operator},
+                        {'name': f'{base}/GeneralInformation/Operator'},
+                    )
+                )
+            for name in (
+                'Comment',
+                'Memo',
+                'UserGroup',
+                'SystemName',
+                'Type',
+                'Version',
+            ):
+                value = general.get(name)
+                if value is not None and str(value).strip():
+                    text = (
+                        str(value)
+                        if name in ('Comment', 'Memo')
+                        else f'{name}: {value}'
+                    )
+                    details['notes'].append(
+                        _record(
+                            _key('rasx_note', f'{name}:{text}'),
+                            {'text': text},
+                            {'text': f'{base}/GeneralInformation/{name}'},
+                        )
+                    )
+            details['sample'].append(
+                _record(
+                    'sample',
+                    {'sample_name': _text(general.get('SampleName'))},
+                    {'sample_name': f'{base}/GeneralInformation/SampleName'},
+                )
+            )
+            hardware = meta.get('HardwareConfig', {})
+            details['detector'].append(
+                _record(
+                    'primary_detector',
+                    {'description': _text(hardware.get('Detector'))},
+                    {
+                        'description': (
+                            f'{base}/HWConfigurations/Categories/Detector/@SelectedUnit'
+                        )
+                    },
+                )
+            )
+            for name, value in hardware.get('optics_settings', {}).items():
+                if _text(value):
+                    text = f'Optics {name}: {value.strip()}'
+                    details['instrument_notes'].append(
+                        _record(
+                            _key('rasx_optics', f'{name}:{value}'),
+                            {'text': text},
+                            {'text': f'{base}/HWConfigurations/Optics/{name}'},
+                        )
+                    )
+        # Keep fixed positions for the axes below when every profile reports
+        # a position in compatible angular or length units.
+        axes = {
+            'ThetaS',
+            'ThetaD',
+            'TwoTheta',
+            'Omega',
+            'Chi',
+            'Phi',
+            'Z',
+            'Zs',
+            'Zr',
+            'Ts',
+            'Alpha',
+            'Beta',
+            'Rx',
+            'Ry',
+        }
+        for name in sorted(axes):
+            entries = [meta.get('Axes', {}).get(name) for meta in profiles]
+            if not entries or any(
+                axis is None or axis.State != 'Fixed' for axis in entries
+            ):
+                continue
+            values = [
+                _parse_metadata_quantity(
+                    axis.Position,
+                    axis.Unit,
+                    f'{self.metadata_paths[index]}/Axes/{name}/@Position',
+                    logger,
+                )
+                for index, axis in enumerate(entries)
+            ]
+            if any(
+                value is None
+                or not (
+                    value.is_compatible_with('radian')
+                    or value.is_compatible_with('meter')
+                )
+                for value in values
+            ):
+                continue
+            unit = values[0].units
+            if not all(value.is_compatible_with(unit) for value in values):
+                continue
+            details['positioners'].append(
+                _record(
+                    _key('rasx_axis', name),
+                    {
+                        'name': name,
+                        'description': 'Fixed axis positions in RASX profile order.',
+                        'value': np.array(
+                            [value.to(unit).magnitude for value in values]
+                        )
+                        * unit,
+                    },
+                    {
+                        'name': (
+                            f'{self.metadata_paths[0]}/Axes/Axis[@Name="{name}"]/@Name'
+                        ),
+                        'description': (
+                            f'{self.metadata_paths[0]}/Axes/Axis[@Name="{name}"]/@State'
+                        ),
+                        'value': [
+                            f'{self.metadata_paths[i]}/Axes/'
+                            f'Axis[@Name="{name}"]/@Position'
+                            for i in range(len(entries))
+                        ],
+                    },
+                )
+            )
+        return {
+            family: _merge_records_by_key(records, logger)
+            for family, records in details.items()
+        }
 
     def get_starttime(self, idx=0, to_seconds=True):
         starttime = self.meta[idx]['ScanInformation']['StartTime']
@@ -325,8 +510,21 @@ class RASXfile:
             return parsed_time
 
 
+def _as_list(
+    value: dict[str, Any] | list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Wrap a single XML entry in a list and use an empty list for missing entries."""
+    return value if isinstance(value, list) else [value] if value else []
+
+
 class BRMLfile:
-    def __init__(self, path, exp_nbr=0, encoding='utf-8', verbose=True):
+    def __init__(
+        self,
+        path: str | PathLike[str] | IO[bytes],
+        exp_nbr: int = 0,
+        encoding: str | None = 'utf-8',
+        verbose: bool = True,
+    ) -> None:
         self.path = path
         with zipfile.ZipFile(path, 'r') as fh:
             experiment = f'Experiment{exp_nbr}'
@@ -342,6 +540,8 @@ class BRMLfile:
 
             self.data = collections.defaultdict(list)
             self.motors = collections.defaultdict(list)
+            self.fixed_information = []
+            self.signal_units = collections.defaultdict(list)
             for i, rawpath in enumerate(rawlist):
                 if verbose:
                     if not i:
@@ -351,6 +551,9 @@ class BRMLfile:
                 with fh.open(rawpath, 'r') as xml:
                     # entering RawData<int>.xml
                     data = xmltodict.parse(xml.read(), encoding=encoding)
+                self.fixed_information.append(
+                    {'path': rawpath, 'value': data['RawData']['FixedInformation']}
+                )
                 dataroute = data['RawData']['DataRoutes']['DataRoute']
                 scaninfo = dataroute['ScanInformation']
                 nsteps = int(scaninfo['MeasurementPoints'])
@@ -363,6 +566,7 @@ class BRMLfile:
                 rdv = dataroute['DataViews']['RawDataView']
                 if not isinstance(rdv, list):
                     rdv = [rdv]
+                recorded_axes = {}
                 for view in rdv:
                     viewtype = view['@xsi:type']
                     vstart = int(view['@Start'])
@@ -370,37 +574,60 @@ class BRMLfile:
                     if viewtype == 'FixedRawDataView':
                         vname = view['@LogicName']
                         self.data[vname].append(rawdata[vstart : (vstart + vlen)])
+                        self.signal_units[vname].append(view.get('Unit', {}))
                     elif viewtype == 'RecordedRawDataView':
                         vname = view['Recording']['@LogicName']
                         self.data[vname].append(rawdata[vstart : (vstart + vlen)])
+                        self.signal_units[vname].append(
+                            view['Recording'].get('Unit', {})
+                        )
+                    elif (
+                        viewtype == 'VaryingRawDataView'
+                        and view['Varying'].get('@LogicName') == 'ScanAxes'
+                        and nsteps > 1
+                    ):
+                        fields = view['Varying']['FieldDefinitions']
+                        if not isinstance(fields, list):
+                            fields = [fields]
+                        for index, field in enumerate(fields):
+                            recorded_axes[field['@FieldName']] = {
+                                'Value': rawdata[vstart + index],
+                                'Unit': field['Restriction']['@Unit'],
+                            }
 
                 self.data['ScanName'].append(scaninfo['@ScanName'])
-                self.data['TimePerStep'].append(scaninfo['TimePerStep'])
+                self.data['TimePerStep'].append(scaninfo.get('TimePerStep'))
                 self.data['TimePerStepEffective'].append(
-                    scaninfo['TimePerStepEffective']
+                    scaninfo.get('TimePerStepEffective')
                 )
-                self.data['ScanMode'].append(scaninfo['ScanMode'])
+                self.data['ScanMode'].append(scaninfo.get('ScanMode'))
+                self.data['start_time'].append(data['RawData'].get('TimeStampStarted'))
+                self.data['end_time'].append(data['RawData'].get('TimeStampFinished'))
 
                 scanaxes = scaninfo['ScanAxes']['ScanAxisInfo']
                 if not isinstance(scanaxes, list):
                     scanaxes = [scanaxes]
                 for axis in scanaxes:
                     aname = axis['@AxisName']
-                    aunit = axis['Unit']['@Base']
-                    aref = float(axis['Reference'])
-                    astart = float(axis['Start']) + aref
-                    astop = float(axis['Stop']) + aref
-                    astep = float(axis['Increment'])
-                    nint = int(round(abs(astop - astart) / astep))
-                    adata = {}  # not originally part of Carsten's code
-                    if nsteps == 1:
-                        # true for rsm scans tested so far
-                        adata['Value'] = np.linspace(astart, astop, nint)
-                    if nsteps > 1:
-                        # true for 1d scans tested so far
-                        adata['Value'] = np.linspace(astart, astop, nsteps)
-                    adata['Unit'] = aunit.lower()
-                    self.data[aname].append(adata)
+                    if aname in recorded_axes:
+                        adata = recorded_axes[aname]
+                    else:
+                        aunit = axis['Unit']['@Base']
+                        aref = float(axis['Reference'])
+                        astart = float(axis['Start']) + aref
+                        astop = float(axis['Stop']) + aref
+                        astep = float(axis['Increment'])
+                        nint = int(round(abs(astop - astart) / astep))
+                        adata = {}  # not originally part of Carsten's code
+                        if nsteps == 1:
+                            # true for rsm scans tested so far
+                            adata['Value'] = np.linspace(astart, astop, nint)
+                        if nsteps > 1:
+                            # true for 1d scans tested so far
+                            adata['Value'] = np.linspace(astart, astop, nsteps)
+                        adata['Unit'] = aunit.lower()
+                    self.data[aname].extend([None] * (i + 1 - len(self.data[aname])))
+                    self.data[aname][i] = adata
 
                 drives = data['RawData']['FixedInformation']['Drives']['InfoData']
                 if not isinstance(drives, list):
@@ -412,7 +639,10 @@ class BRMLfile:
                     adata = {}  # not originally part of Carsten's code
                     adata['Value'] = apos
                     adata['Unit'] = aunit.lower()
-                    self.motors[aname].append(adata)
+                    self.motors[aname].extend(
+                        [None] * (i + 1 - len(self.motors[aname]))
+                    )
+                    self.motors[aname][i] = adata
 
             # (block starts) not originally part of Carsten's code
             try:
@@ -423,7 +653,9 @@ class BRMLfile:
                 self.mounted_optics_info = []
             # (block end) not originally part of Carsten's code
 
-    def get_scan_data(self, logger: 'BoundLogger' = None):
+    def get_scan_data(
+        self, logger: 'BoundLogger | None' = None
+    ) -> dict[str, list[pint.Quantity | None] | None]:
         """
         Collect intensity, two_theta, and axis positions. If units are not available for
         two_theta or axis positions, they will default to 'deg'.
@@ -444,46 +676,36 @@ class BRMLfile:
         if len(counter_key) > 1:
             raise ValueError('More than one intensity counters found.')
 
-        for scan_intensity in self.data[counter_key[0]]:
+        signal_units = self.signal_units[counter_key[0]]
+        for index, scan_intensity in enumerate(self.data[counter_key[0]]):
             reshaped_intensity = scan_intensity.reshape(-1)
-            output['intensity'].append(to_pint_quantity(reshaped_intensity, None))
-        # TwoTheta is list of dicts
-        if 'TwoTheta' not in self.data:
-            output['2Theta'] = None
-        else:
-            for scan_two_theta in self.data['TwoTheta']:
-                scan_two_theta_value = scan_two_theta.get('Value', np.array([]))
-                if not isinstance(scan_two_theta_value, np.ndarray):
-                    scan_two_theta_value = np.array([scan_two_theta_value])
-                scan_two_theta_value = scan_two_theta_value.reshape(-1)
-                output['2Theta'].append(
-                    to_pint_quantity(
-                        scan_two_theta.get('Value', np.array([])),
-                        scan_two_theta.get('Unit', 'deg'),
-                    )
+            units = signal_units[index]
+            output['intensity'].append(
+                intensity_quantity(
+                    reshaped_intensity, units.get('@Base'), prefix=units.get('@Prefix')
                 )
-
-        # Theta is used in place of Omega in the BRML file
-        for axis in ['Theta', 'Chi', 'Phi']:
-            if axis not in self.motors:
-                output[axis] = None
-                continue
-            # each axis is list of dicts
-            for ax_data_per_scan in self.motors[axis]:
-                ax_data_value = ax_data_per_scan.get('Value', np.array([]))
-                if not isinstance(ax_data_value, np.ndarray):
-                    ax_data_value = np.array([ax_data_value])
-                ax_data_value = ax_data_value.reshape(-1)
-                output[axis].append(
+            )
+        # Prefer recorded/scanned positions per block, not for the whole file.
+        for axis in ['TwoTheta', 'Theta', 'Chi', 'Phi']:
+            scanned, fixed = self.data.get(axis, []), self.motors.get(axis, [])
+            positions = []
+            for index in range(len(output['intensity'])):
+                position = scanned[index] if index < len(scanned) else None
+                if position is None and index < len(fixed):
+                    position = fixed[index]
+                positions.append(
                     to_pint_quantity(
-                        ax_data_value,
-                        ax_data_per_scan.get('Unit', 'deg'),
+                        np.atleast_1d(position['Value']), position.get('Unit', 'deg')
                     )
+                    if position is not None
+                    else None
                 )
+            key = '2Theta' if axis == 'TwoTheta' else axis
+            output[key] = positions if any(p is not None for p in positions) else None
 
         return output
 
-    def get_scan_info(self):
+    def get_scan_info(self) -> dict[str, Any]:
         """
         Collects the scan information from self.data if available.
 
@@ -491,23 +713,25 @@ class BRMLfile:
             Dict[str, Any]: contains information about the scan
         """
         output = collections.defaultdict(list)
-        for key in ['ScanName']:
-            if self.data.get(key) is not None:
-                output[key] = self.data.get(key)[0]
+        for key in ['ScanName', 'ScanMode', 'start_time']:
+            if (values := self.data.get(key)) is not None:
+                output[key] = values[0]
+        if self.data.get('end_time'):
+            output['end_time'] = self.data['end_time'][-1]
 
         return output
 
-    def get_source_info(self):
+    def get_source_info(self) -> dict[str, str | pint.Quantity]:
         """
         Collects meta information of the X-ray source along with associated units.
 
         Returns:
-            Dict[str, Any]: Each dict item contains a list with numerical value
-                (float or int) at index 0 and unit (str) at index 1. One exception
-                is the item with key 'TubeMaterial' which has str at both indices.
-                If quantity is not available, the dict item will default to [].
+            Dict[str, Any]: The dictionary contains 'TubeMaterial' as reported
+                and numeric source values as Pint quantities. Missing values
+                are omitted. The dictionary is empty if no source information
+                is available.
         """
-        output = collections.defaultdict(list)
+        output: dict[str, str | pint.Quantity] = {}
 
         source = {}
         for component in self.mounted_optics_info:
@@ -550,3 +774,173 @@ class BRMLfile:
                     )
 
         return output
+
+    def get_metadata_details(
+        self, logger: 'BoundLogger | None' = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """
+        Extract fixed drive positions and instrument metadata from BRML.
+
+        Drive positions are included when every scan provides values with
+        compatible units. The positions follow the order of the RawData files.
+
+        Args:
+            logger (BoundLogger, optional): Logger for invalid or conflicting metadata.
+
+        Returns:
+            dict: Metadata records grouped by category, with source paths for
+                each retained field.
+        """
+        details: dict[str, list[dict[str, Any]]] = {'positioners': [], 'detector': []}
+        for name, entries in self.motors.items():
+            if len(entries) != len(self.data['ScanName']) or any(
+                entry is None for entry in entries
+            ):
+                continue
+            positions = [
+                _parse_metadata_quantity(
+                    entry.get('Value'),
+                    entry.get('Unit'),
+                    f'Drives/{name}/Position',
+                    logger,
+                )
+                for entry in entries
+            ]
+            if any(
+                value is None
+                or not (
+                    value.is_compatible_with('radian')
+                    or value.is_compatible_with('meter')
+                )
+                for value in positions
+            ):
+                continue
+            unit = positions[0].units
+            if not all(value.is_compatible_with(unit) for value in positions):
+                continue
+            details['positioners'].append(
+                _record(
+                    _key('brml_motor', name),
+                    {
+                        'name': name,
+                        'description': (
+                            'Fixed drive positions recorded in RawData block order.'
+                        ),
+                        'value': np.array(
+                            [value.to(unit).magnitude for value in positions]
+                        )
+                        * unit,
+                    },
+                    {
+                        'name': (
+                            f'FixedInformation/Drives/'
+                            f'InfoData[@LogicName="{name}"]/@LogicName'
+                        ),
+                        'description': 'FixedInformation/Drives',
+                        'value': [
+                            f'{item["path"]}/FixedInformation/Drives/'
+                            f'InfoData[@LogicName="{name}"]/Position/@Value'
+                            for item in self.fixed_information
+                        ],
+                    },
+                )
+            )
+        for item in self.fixed_information:
+            detector_count = len(details['detector'])
+            for side in ('PrimaryTracks', 'SecondaryTracks'):
+                tracks = item['value'].get('Instrument', {}).get(side, {})
+                for track in _as_list(tracks.get('TrackInfoData')):
+                    for index, node in enumerate(
+                        _as_list(track.get('MountedOptics', {}).get('InfoData'))
+                    ):
+                        base = (
+                            f'{item["path"]}/FixedInformation/Instrument/{side}/'
+                            'TrackInfoData'
+                            f'[@LogicName="{track.get("@LogicName", "")}"]/'
+                            f'MountedOptics/InfoData[{index + 1}]'
+                        )
+                        key = _key(
+                            f'brml_{side}',
+                            node.get('BeringInfo', {}).get('@ObjectPath')
+                            or (
+                                f'{track.get("@LogicName", "")}/'
+                                f'{node.get("@LogicName", index)}'
+                            ),
+                        )
+                        name = _text(node.get('@VisibleName'))
+                        kind = node.get('@xsi:type', '')
+                        class_path = node.get('BeringInfo', {}).get('@ClassPath', '')
+                        values: dict[str, Any] = {'name': name}
+                        sources = {'name': f'{base}/@VisibleName'}
+                        tube = node.get('Tube', {})
+                        serial = _text(tube.get('SerialNumber', {}).get('@Value'))
+                        if serial:
+                            details.setdefault('source_fabrication', []).append(
+                                _record(
+                                    'tube_fabrication',
+                                    {'serial_number': serial},
+                                    {
+                                        'serial_number': (
+                                            f'{base}/Tube/SerialNumber/@Value'
+                                        )
+                                    },
+                                )
+                            )
+                        if '/Optic/Detector/' in class_path:
+                            details['detector'].append(
+                                _record(
+                                    'primary_detector',
+                                    {'description': name},
+                                    {'description': f'{base}/@VisibleName'},
+                                )
+                            )
+                            continue
+                        if kind in (
+                            'FixedSlitInfoDataExt',
+                            'VarSlitInfoData',
+                            'DetectorSlitInfoData',
+                        ):
+                            field = 'SlitWidth' if 'SlitWidth' in node else 'Height'
+                            size = node.get(field, {})
+                            values['size'] = _parse_metadata_quantity(
+                                size.get('@Value'),
+                                size.get('@Unit'),
+                                f'{base}/{field}',
+                                logger,
+                                'meter',
+                            )
+                            sources['size'] = f'{base}/{field}/@Value'
+                            values['description'] = (
+                                f'Slit in {side}. Opening field: {field}.'
+                            )
+                            sources['description'] = base
+                            family = 'apertures'
+                        elif kind == 'GoebelMirrorInfoData':
+                            family = 'mirrors'
+                        else:
+                            # Product names do not establish crystal
+                            # material or geometry.
+                            text = (
+                                f'Mounted optic {side}/'
+                                f'{node.get("@LogicName", index)}: '
+                                f'{name or kind}; source type {kind}.'
+                            )
+                            details.setdefault('instrument_notes', []).append(
+                                _record(key, {'text': text}, {'text': base})
+                            )
+                            continue
+                        details.setdefault(family, []).append(
+                            _record(key, values, sources)
+                        )
+            if len(details['detector']) == detector_count:
+                details['detector'].append(
+                    _record(
+                        'primary_detector',
+                        {'description': None},
+                        {},
+                    )
+                )
+        return {
+            family: _merge_records_by_key(records, logger)
+            for family, records in details.items()
+        }

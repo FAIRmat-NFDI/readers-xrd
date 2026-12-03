@@ -30,6 +30,14 @@ raw_file_path = "<filepath>.raw"
 raw_data_dict = read_bruker_raw(raw_file_path)
 ```
 
+The readers return a Python dictionary with intensity and available scan
+coordinates as Pint quantities, plus metadata. The original order of scans and
+measurement points is preserved. Count-scale signals are dimensionless, and
+signals declared in supported count-rate units are returned in `count/s`. When available,
+`countTime` gives the nominal acquisition time per point in seconds, distinct
+from the total measurement duration and detector live time. Missing metadata
+fields are omitted or set to `None`.
+
 Currently, the following file extensions are supported:
 
 | File Extension    | Corresponding Reader Function     | Vendor/Format                            | Notes                                    |
@@ -39,12 +47,18 @@ Currently, the following file extensions are supported:
 | `.brml`           | `read_bruker_brml`                | Bruker                                   |                                          |
 | `.raw`            | `read_bruker_raw`                 | Bruker/Siemens RAW v4                    | Single-axis scans only, extracts anode material and wavelengths |
 
-**Note on `.raw` files**: The parser supports **Bruker/Siemens RAW v4** format for single-axis theta-2theta powder diffraction scans. It extracts:
+**Note on `.raw` files**: The parser supports one **Bruker/Siemens RAW v4**
+measurement range in `Locked Coupled` mode for single-axis theta-2theta powder
+diffraction scans. It extracts:
 - Scan parameters (angles, step size, scan axis)
-- X-ray tube anode material (from binary file offset 0x01A8)
-- Wavelengths (K-alpha1, K-alpha2, K-beta) via lookup table from International Tables for Crystallography
+- X-ray tube anode material from the RAW4 source block
+- Wavelengths (K-alpha1, K-alpha2, K-beta) from the RAW4 source block, with
+  reference values used as fallback where appropriate. The K-alpha1 and
+  K-alpha2 reference values come from the *International Tables for
+  Crystallography*.
 
-Multi-axis scans (texture, pole figures) are not validated and may not parse correctly.
+Other RAW versions, multiple measurement ranges and unsupported scan modes are
+rejected.
 
 ## Development
 The package is still under development. To contribute, start with simply raising an
